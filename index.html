@@ -69,10 +69,38 @@
     const SUPABASE_URL = 'https://xpqlwzvymmokugwpmros.supabase.co'; // GANTI DENGAN PROJECT URL ANDA
     const SUPABASE_ANON_KEY = 'sb_publishable_QozfhV0ukn11es53vUaM-A_om0SgBQl';         // GANTI DENGAN ANON PUBLIC KEY ANDA
 
-    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-    const sbRegisterClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-      auth: { persistSession: false, autoRefreshToken: false }
+    function isSupabaseConfigured() {
+      return (
+        SUPABASE_URL &&
+        SUPABASE_ANON_KEY &&
+        !SUPABASE_URL.includes('PROYEK-ANDA') &&
+        !SUPABASE_ANON_KEY.includes('ISI-ANON-KEY-ANDA')
+      );
+    }
+
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: true,
+        storageKey: 'super-guru-main-auth'
+      }
     });
+
+    function getRegisterClient() {
+      return window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+          detectSessionInUrl: false,
+          storageKey: 'super-guru-register-temp'
+        }
+      });
+    }
+
+    function isAdminRole(role) {
+      return toSafeText(role).trim().toLowerCase() === 'admin';
+    }
 
     function generateUUID() {
       if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -540,7 +568,7 @@
     }
 
     async function saveStateNow() {
-      if (!appState.currentUser || appState.currentUser.role === 'Admin') return;
+      if (!appState.currentUser || isAdminRole(appState.currentUser.role)) return;
       try {
         const slice = extractWorkspaceSlice(appState);
         await sb.from('teacher_workspaces').upsert({
@@ -3457,17 +3485,30 @@
     // HANDLER AUTENTIKASI & AKSI GLOBAL
     // --------------------------------------------------------------------------
     async function loadUserWorkspaceAndRender(profile) {
-      const { data: setting } = await sb.from('app_settings').select('admin_whatsapp').eq('id', 1).maybeSingle();
-      if (setting && setting.admin_whatsapp) {
-        appState.adminWhatsApp = setting.admin_whatsapp;
+      try {
+        const { data: setting } = await sb
+          .from('app_settings')
+          .select('admin_whatsapp')
+          .eq('id', 1)
+          .maybeSingle();
+
+        if (setting && setting.admin_whatsapp) {
+          appState.adminWhatsApp = setting.admin_whatsapp;
+        }
+      } catch (err) {
+        console.warn('Info app_settings belum tersedia:', err);
       }
 
-      if (profile.role === 'Admin') {
-        const { data: allProfiles } = await sb
+      if (isAdminRole(profile.role)) {
+        const { data: allProfiles, error: listErr } = await sb
           .from('profiles')
           .select('*')
           .order('created_at', { ascending: false });
-        appState.registeredTeachers = allProfiles || [];
+
+        if (listErr) {
+          console.error('Gagal memuat daftar guru:', listErr);
+        }
+        appState.registeredTeachers = allProfiles || [profile];
         appState.currentUser = profile;
       } else {
         const { data: ws } = await sb
@@ -3499,6 +3540,16 @@
 
       if (errBox) errBox.classList.add('hidden');
 
+      if (!isSupabaseConfigured()) {
+        const msg = 'Konfigurasi SUPABASE_URL dan SUPABASE_ANON_KEY belum diisi pada file index.html.';
+        if (errBox) {
+          errBox.classList.remove('hidden');
+          errBox.textContent = msg;
+        }
+        showToast('Konfigurasi Belum Lengkap', msg, 'error');
+        return;
+      }
+
       const { data: authData, error: authErr } = await sb.auth.signInWithPassword({
         email: idVal,
         password: passVal
@@ -3518,11 +3569,13 @@
         .from('profiles')
         .select('*')
         .eq('id', authData.user.id)
-        .single();
+        .maybeSingle();
 
       if (profErr || !profile || !profile.is_active) {
         await sb.auth.signOut();
-        const msg = 'Akun Anda belum aktif atau masa berlangganan telah berakhir. Hubungi Admin.';
+        const msg = profErr
+          ? 'Gagal membaca profil dari database (' + profErr.message + ').'
+          : 'Akun Anda belum aktif atau profil belum terdaftar. Hubungi Admin.';
         if (errBox) {
           errBox.classList.remove('hidden');
           errBox.textContent = msg;
@@ -3680,7 +3733,8 @@
         return;
       }
 
-      const { data: signUpData, error: signUpErr } = await sbRegisterClient.auth.signUp({
+      const registerClient = getRegisterClient();
+      const { data: signUpData, error: signUpErr } = await registerClient.auth.signUp({
         email: email,
         password: pass
       });
@@ -3753,7 +3807,7 @@
     }
 
     function renderAdminModule() {
-      const teachers = (appState.registeredTeachers || []).filter(u => u.role !== 'Admin');
+      const teachers = (appState.registeredTeachers || []).filter(u => !isAdminRole(u.role));
       const q = uiState.adminSearch.toLowerCase();
       const filtered = q
         ? teachers.filter(t =>
@@ -6004,7 +6058,7 @@
         return;
       }
 
-      const isAdmin = appState.currentUser.role === 'Admin';
+      const isAdmin = isAdminRole(appState.currentUser.role);
       const derived = getDerivedMetrics();
 
       if (isAdmin) {
@@ -6149,27 +6203,43 @@
       if (uiState.activeMenu === 'profil_guru') initSignatureCanvas();
     }
 
-    async function bootstrapApp() {
-      const { data: { session } } = await sb.auth.getSession();
-      if (session && session.user) {
-        const { data: profile } = await sb
-          .from('profiles')
-          .select('*')
-          .eq('id', session.user.id)
-          .maybeSingle();
+    let isBootstrapping = false;
 
-        if (profile && profile.is_active) {
-          await loadUserWorkspaceAndRender(profile);
+    async function bootstrapApp() {
+      if (isBootstrapping) return;
+      isBootstrapping = true;
+
+      try {
+        if (!isSupabaseConfigured()) {
+          renderApp();
           return;
         }
+
+        const { data: { session }, error: sessionErr } = await sb.auth.getSession();
+        if (!sessionErr && session && session.user) {
+          const { data: profile, error: profErr } = await sb
+            .from('profiles')
+            .select('*')
+            .eq('id', session.user.id)
+            .maybeSingle();
+
+          if (!profErr && profile && profile.is_active) {
+            await loadUserWorkspaceAndRender(profile);
+            return;
+          }
+        }
+      } catch (err) {
+        console.error('Kesalahan saat inisialisasi aplikasi:', err);
+      } finally {
+        isBootstrapping = false;
       }
+
       renderApp();
     }
 
-    document.addEventListener('DOMContentLoaded', () => {
-      bootstrapApp();
-    });
-    if (document.readyState !== 'loading') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', bootstrapApp, { once: true });
+    } else {
       bootstrapApp();
     }
   </script>
